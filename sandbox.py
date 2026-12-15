@@ -8,10 +8,14 @@
 
 from __future__ import annotations
 
+import argparse
+import fnmatch
 import os
 import re
+import subprocess
+import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
@@ -20,6 +24,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 TOP_KEYS = {"repos"}
 REPO_KEYS = {"path", "branch"}
+SECRET_PATTERNS = [".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "id_rsa*"]
+SERVICE = "pi"
 
 
 class ToolError(Exception):
@@ -78,3 +84,160 @@ def load_config(path: Path) -> dict[str, RepoConfig]:
             branch=None if branch is None else str(branch),
         )
     return result
+
+
+def info(message: str) -> None:
+    print(message, flush=True)
+
+
+def run(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    input: bytes | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a command without a shell. Output is captured as bytes."""
+    try:
+        result = subprocess.run(cmd, cwd=cwd, input=input, capture_output=True)
+    except FileNotFoundError:
+        raise ToolError(f"Program not found: {cmd[0]}. Is it installed and on the PATH?") from None
+    if check and result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ToolError(f"Command failed: {' '.join(cmd)}\n{stderr}")
+    return result
+
+
+def pi_exec(
+    args: list[str],
+    *,
+    workdir: str | None = None,
+    input: bytes | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a command in the pi container as its default user (node)."""
+    cmd = ["docker", "compose", "exec", "-T"]
+    if workdir:
+        cmd += ["-w", workdir]
+    cmd += [SERVICE, *args]
+    return run(cmd, cwd=SCRIPT_DIR, input=input, check=check)
+
+
+def ensure_pi_running() -> None:
+    out = run(
+        ["docker", "compose", "ps", "--status", "running", "--services"], cwd=SCRIPT_DIR
+    ).stdout.decode("utf-8", errors="replace")
+    if SERVICE not in out.split():
+        raise ToolError(
+            f"The '{SERVICE}' container is not running. Start it in {SCRIPT_DIR} with:\n"
+            f"  docker compose up -d\n"
+            f"Then send the token (README section 3)."
+        )
+
+
+def container_dir(repo: RepoConfig) -> str:
+    return f"/workspace/{repo.name}"
+
+
+def container_dir_exists(repo: RepoConfig) -> bool:
+    return pi_exec(["test", "-d", container_dir(repo)], check=False).returncode == 0
+
+
+def host_git(repo: RepoConfig, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    return run(["git", "-C", str(repo.path), *args], check=check)
+
+
+def resolve_branch(repo: RepoConfig) -> str:
+    if not repo.path.is_dir():
+        raise ToolError(f"{repo.name}: folder not found: {repo.path}")
+    if host_git(repo, "rev-parse", "--git-dir", check=False).returncode != 0:
+        raise ToolError(f"{repo.name}: not a git repository: {repo.path}")
+    branch = repo.branch
+    if branch is None:
+        r = host_git(repo, "symbolic-ref", "--short", "HEAD", check=False)
+        if r.returncode != 0:
+            raise ToolError(
+                f"{repo.name}: no current branch in {repo.path}. Set 'branch' in sandbox.yaml."
+            )
+        branch = r.stdout.decode("utf-8").strip()
+    r = host_git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}",
+                 check=False)
+    if r.returncode != 0:
+        raise ToolError(
+            f"{repo.name}: branch '{branch}' in {repo.path} does not exist or has no commits.\n"
+            f"Make a first commit, for example: git commit --allow-empty -m \"Initial commit\""
+        )
+    return branch
+
+
+def find_secret_files(paths: list[str]) -> list[str]:
+    return [
+        p for p in paths
+        if any(fnmatch.fnmatchcase(PurePosixPath(p).name, pat) for pat in SECRET_PATTERNS)
+    ]
+
+
+def cmd_push(repo: RepoConfig, *, replace: bool, allow_secret_files: bool) -> None:
+    raise ToolError("not implemented")
+
+
+def cmd_update(repo: RepoConfig, *, discard: bool) -> None:
+    raise ToolError("not implemented")
+
+
+def cmd_pull(repo: RepoConfig) -> None:
+    raise ToolError("not implemented")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sandbox.py",
+        description="Move a host repository in and out of the Pi sandbox container.",
+    )
+    parser.add_argument(
+        "--config", type=Path, default=SCRIPT_DIR / "sandbox.yaml",
+        help="configuration file (default: sandbox.yaml next to this script)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("push", help="copy a host repository into the container")
+    p.add_argument("name")
+    p.add_argument("--replace", action="store_true",
+                   help="remove the copy in the container first (unpulled work is lost)")
+    p.add_argument("--allow-secret-files", action="store_true",
+                   help="copy even if secret file names are found")
+
+    p = sub.add_parser("update", help="bring new host commits into the container copy")
+    p.add_argument("name")
+    p.add_argument("--discard", action="store_true",
+                   help="discard Pi's work in the container (pull it first)")
+
+    p = sub.add_parser("pull", help="save Pi's work as a patch file (never applied)")
+    p.add_argument("name")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        config = load_config(args.config)
+        repo = config.get(args.name)
+        if repo is None:
+            raise ToolError(
+                f"'{args.name}' is not in {args.config}. Known names: {', '.join(sorted(config))}"
+            )
+        ensure_pi_running()
+        if args.command == "push":
+            cmd_push(repo, replace=args.replace, allow_secret_files=args.allow_secret_files)
+        elif args.command == "update":
+            cmd_update(repo, discard=args.discard)
+        else:
+            cmd_pull(repo)
+    except ToolError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

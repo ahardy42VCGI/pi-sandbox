@@ -6,6 +6,8 @@
 # ///
 """Unit tests for sandbox.py. Run with: uv run tests/test_sandbox.py"""
 
+import contextlib
+import io
 import sys
 import tempfile
 import textwrap
@@ -95,6 +97,33 @@ class ConfigTests(unittest.TestCase):
     def test_load_config_missing_file(self):
         with self.assertRaisesRegex(sandbox.ToolError, "sandbox.example.yaml"):
             sandbox.load_config(self.tmp / "nope.yaml")
+
+
+class SecretFileTests(unittest.TestCase):
+    def test_find_secret_files_matches_in_subfolders(self):
+        files = [".env", "config/.env", "deploy/.env.production", "certs/server.pem",
+                 "a/b/tls.key", "x.pfx", "y.p12", "home/id_rsa", "home/id_rsa.pub",
+                 "src/app.py"]
+        self.assertEqual(sandbox.find_secret_files(files), files[:-1])
+
+    def test_find_secret_files_ignores_lookalikes(self):
+        self.assertEqual(
+            sandbox.find_secret_files(
+                ["environment.py", ".envrc", "keys.md", "monkey.pyc", "docs/pem.txt"]),
+            [])
+
+
+class MainTests(unittest.TestCase):
+    def test_main_unknown_repo_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "sandbox.yaml"
+            p.write_text("repos:\n  app:\n    path: /x\n", encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = sandbox.main(["--config", str(p), "pull", "other"])
+        self.assertEqual(code, 1)
+        self.assertIn("app", err.getvalue())
+        self.assertIn("other", err.getvalue())
 
 
 if __name__ == "__main__":
