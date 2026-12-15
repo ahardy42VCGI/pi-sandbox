@@ -1,3 +1,5 @@
 .env
 *.patch
 *.bundle
+sandbox.yaml
+patches/

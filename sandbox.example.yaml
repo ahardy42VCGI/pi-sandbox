@@ -1,0 +1,13 @@
+# Copy this file to sandbox.yaml (not committed) and edit it.
+#
+# Each entry under "repos" is one host repository.
+# The name is used on the command line and as the folder in the container:
+#   uv run sandbox.py push my-repo   ->   /workspace/my-repo
+# Names can have letters, digits, ".", "_" and "-" only.
+
+repos:
+  my-repo:
+    # The host repository. Forward slashes work on Windows. "~" is your home folder.
+    path: C:/src/my-repo
+    # Optional. The branch to copy in. Default: the current branch of the host repository.
+    branch: main
