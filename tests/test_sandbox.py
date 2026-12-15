@@ -8,6 +8,7 @@
 
 import contextlib
 import io
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -108,6 +109,10 @@ class SecretFileTests(unittest.TestCase):
                  "src/app.py"]
         self.assertEqual(sandbox.find_secret_files(files), files[:-1])
 
+    def test_find_secret_files_ignores_case(self):
+        files = [".ENV", "Server.PEM", "home/ID_RSA", "Deploy/.Env.Production"]
+        self.assertEqual(sandbox.find_secret_files(files), files)
+
     def test_find_secret_files_ignores_lookalikes(self):
         self.assertEqual(
             sandbox.find_secret_files(
@@ -148,9 +153,45 @@ class PullHelperTests(unittest.TestCase):
     def test_apply_command(self):
         repo, patch_file = Path("C:/src/My App"), Path("C:/p/x.patch")
         self.assertEqual(sandbox.apply_command(repo, patch_file, False),
-                         ["git", "-C", str(repo), "apply", str(patch_file)])
+                         ["git", "-C", "C:/src/My App", "apply", "C:/p/x.patch"])
         self.assertEqual(sandbox.apply_command(repo, patch_file, True),
-                         ["git", "-C", str(repo), "apply", "--ignore-whitespace", str(patch_file)])
+                         ["git", "-C", "C:/src/My App", "apply", "--ignore-whitespace",
+                          "C:/p/x.patch"])
+
+    def test_display_command_works_in_powershell_and_git_bash(self):
+        # Forward slashes and single quotes: no backslash loss in Git Bash,
+        # no $ expansion in PowerShell.
+        cmd = sandbox.apply_command(Path("C:/src/My $App"), Path("C:/p/x.patch"), False)
+        self.assertEqual(sandbox.display_command(cmd),
+                         "git -C 'C:/src/My $App' apply 'C:/p/x.patch'")
+
+
+class BranchWarningTests(unittest.TestCase):
+    def git(self, repo: Path, *args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c",
+                        "user.email=t@localhost", *args], check=True, capture_output=True)
+
+    def test_branch_warning_when_other_branch_checked_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_path = Path(tmp) / "r"
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo_path)], check=True)
+            self.git(repo_path, "commit", "-q", "--allow-empty", "-m", "one")
+            self.git(repo_path, "switch", "-q", "-c", "feature")
+            repo = sandbox.RepoConfig("r", repo_path, "main")
+            warning = sandbox.branch_warning(repo, "main")
+            self.assertIsNotNone(warning)
+            self.assertIn("feature", warning)
+            self.assertIsNone(sandbox.branch_warning(repo, "feature"))
+
+
+class CleanTextTests(unittest.TestCase):
+    def test_clean_text_removes_terminal_control_characters(self):
+        text = sandbox.clean_text("ok\x1b[2K\rfake\x07 line\n\tnext\x9b")
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\r", text)
+        self.assertNotIn("\x07", text)
+        self.assertNotIn("\x9b", text)
+        self.assertIn("\n\tnext", text)
 
 
 if __name__ == "__main__":

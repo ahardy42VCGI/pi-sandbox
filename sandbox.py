@@ -90,8 +90,20 @@ def load_config(path: Path) -> dict[str, RepoConfig]:
     return result
 
 
+def clean_text(text: str) -> str:
+    """Replace terminal control characters (except newline and tab) with '?'.
+
+    Text from the container (git errors, file names in the patch summary) must not be
+    able to move the cursor, erase lines, or fake output in the user's terminal.
+    """
+    return "".join(
+        c if c in "\n\t" or not (ord(c) < 32 or 0x7F <= ord(c) <= 0x9F) else "?"
+        for c in text
+    )
+
+
 def info(message: str) -> None:
-    print(message, flush=True)
+    print(clean_text(message), flush=True)
 
 
 def run(
@@ -175,10 +187,22 @@ def resolve_branch(repo: RepoConfig) -> str:
 
 
 def find_secret_files(paths: list[str]) -> list[str]:
+    # Case-insensitive: Windows and macOS file systems treat .ENV and .env the same.
     return [
         p for p in paths
-        if any(fnmatch.fnmatchcase(PurePosixPath(p).name, pat) for pat in SECRET_PATTERNS)
+        if any(fnmatch.fnmatchcase(PurePosixPath(p).name.lower(), pat) for pat in SECRET_PATTERNS)
     ]
+
+
+def branch_warning(repo: RepoConfig, branch: str) -> str | None:
+    """A warning if the host has another branch checked out than the configured one."""
+    r = host_git(repo, "symbolic-ref", "--short", "HEAD", check=False)
+    current = r.stdout.decode("utf-8", errors="replace").strip() if r.returncode == 0 else ""
+    if current == branch:
+        return None
+    shown = f"branch '{current}'" if current else "a detached HEAD"
+    return (f"Warning: {repo.path} has {shown} checked out, not '{branch}'. "
+            f"Checks and 'git apply' use the checked-out files.")
 
 
 @contextlib.contextmanager
@@ -204,6 +228,9 @@ def cmd_push(repo: RepoConfig, *, replace: bool, allow_secret_files: bool) -> No
     branch = resolve_branch(repo)
     dest = container_dir(repo)
 
+    warning = branch_warning(repo, branch)
+    if warning:
+        info(warning)
     if host_git(repo, "status", "--porcelain").stdout.strip():
         info(f"Warning: uncommitted changes in {repo.path} are not copied.")
 
@@ -279,12 +306,19 @@ def patch_path(name: str, now: datetime) -> Path:
 
 
 def apply_command(repo_path: Path, patch: Path, ignore_whitespace: bool) -> list[str]:
-    return ["git", "-C", str(repo_path), "apply",
-            *(["--ignore-whitespace"] if ignore_whitespace else []), str(patch)]
+    # Forward slashes: Git Bash drops unquoted backslashes; git accepts / on Windows.
+    return ["git", "-C", repo_path.as_posix(), "apply",
+            *(["--ignore-whitespace"] if ignore_whitespace else []), patch.as_posix()]
+
+
+SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9._/=-]+$")
 
 
 def display_command(cmd: list[str]) -> str:
-    return " ".join(f'"{c}"' if " " in c else c for c in cmd)
+    """Join for display. Single quotes work in PowerShell, Git Bash, and zsh, and stop
+    '$' expansion."""
+    return " ".join(c if SAFE_ARG_RE.match(c) else "'" + c.replace("'", "''") + "'"
+                    for c in cmd)
 
 
 def require_container_dir(repo: RepoConfig) -> str:
@@ -308,6 +342,10 @@ def cmd_pull(repo: RepoConfig) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(patch)
     info(f"Patch saved: {path}")
+
+    warning = branch_warning(repo, branch)
+    if warning:
+        info(warning)
 
     stat = host_git(repo, "apply", "--stat", str(path), check=False)
     info(stat.stdout.decode("utf-8", errors="replace").rstrip())
@@ -381,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             cmd_pull(repo)
     except ToolError as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print(clean_text(f"Error: {e}"), file=sys.stderr)
         return 1
     return 0
 
