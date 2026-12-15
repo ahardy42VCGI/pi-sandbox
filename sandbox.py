@@ -18,6 +18,7 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 import yaml
@@ -242,8 +243,66 @@ def cmd_update(repo: RepoConfig, *, discard: bool) -> None:
     raise ToolError("not implemented")
 
 
+def patch_path(name: str, now: datetime) -> Path:
+    return SCRIPT_DIR / "patches" / f"{name}-{now:%Y%m%d-%H%M%S}.patch"
+
+
+def apply_command(repo_path: Path, patch: Path, ignore_whitespace: bool) -> list[str]:
+    return ["git", "-C", str(repo_path), "apply",
+            *(["--ignore-whitespace"] if ignore_whitespace else []), str(patch)]
+
+
+def display_command(cmd: list[str]) -> str:
+    return " ".join(f'"{c}"' if " " in c else c for c in cmd)
+
+
+def require_container_dir(repo: RepoConfig) -> str:
+    dest = container_dir(repo)
+    if not container_dir_exists(repo):
+        raise ToolError(f"{dest} does not exist in the container. Use 'push {repo.name}' first.")
+    return dest
+
+
 def cmd_pull(repo: RepoConfig) -> None:
-    raise ToolError("not implemented")
+    branch = resolve_branch(repo)
+    dest = require_container_dir(repo)
+
+    pi_exec(["git", "add", "-A"], workdir=dest)
+    patch = pi_exec(["git", "diff", "--binary", "--cached", "sandbox-base"], workdir=dest).stdout
+    if not patch.strip():
+        info(f"No changes in {dest} since sandbox-base. No patch written.")
+        return
+
+    path = patch_path(repo.name, datetime.now())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(patch)
+    info(f"Patch saved: {path}")
+
+    stat = host_git(repo, "apply", "--stat", str(path), check=False)
+    info(stat.stdout.decode("utf-8", errors="replace").rstrip())
+
+    ignore_ws = False
+    check = host_git(repo, "apply", "--check", str(path), check=False)
+    if check.returncode == 0:
+        info(f"Check: the patch applies to {repo.path}.")
+    else:
+        retry = host_git(repo, "apply", "--check", "--ignore-whitespace", str(path), check=False)
+        if retry.returncode == 0:
+            ignore_ws = True
+            info(f"Check: the patch applies to {repo.path} only with --ignore-whitespace "
+                 f"(line endings differ).")
+        else:
+            info(f"Check: the patch does NOT apply to {repo.path}:")
+            info(check.stderr.decode("utf-8", errors="replace").rstrip())
+
+    base = pi_exec(["git", "rev-parse", "sandbox-base"], workdir=dest).stdout.decode().strip()
+    head = host_git(repo, "rev-parse", f"refs/heads/{branch}").stdout.decode().strip()
+    if base != head:
+        info(f"Warning: the patch was made against {base[:12]}, but '{branch}' on the host "
+             f"is at {head[:12]}.")
+
+    info("Read the patch. To apply it after review:")
+    info(f"  {display_command(apply_command(repo.path, path, ignore_ws))}")
 
 
 def build_parser() -> argparse.ArgumentParser:

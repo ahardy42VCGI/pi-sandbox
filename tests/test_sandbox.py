@@ -12,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -137,6 +138,19 @@ class BundleTests(unittest.TestCase):
                         self.assertEqual(path, "/tmp/sandbox-app.bundle")
                         raise RuntimeError("clone failed")
         pe.assert_called_with(["rm", "-f", "/tmp/sandbox-app.bundle"], check=False)
+
+
+class PullHelperTests(unittest.TestCase):
+    def test_patch_path(self):
+        p = sandbox.patch_path("app", datetime(2026, 12, 15, 9, 5, 7))
+        self.assertEqual(p, sandbox.SCRIPT_DIR / "patches" / "app-20261215-090507.patch")
+
+    def test_apply_command(self):
+        repo, patch_file = Path("C:/src/My App"), Path("C:/p/x.patch")
+        self.assertEqual(sandbox.apply_command(repo, patch_file, False),
+                         ["git", "-C", str(repo), "apply", str(patch_file)])
+        self.assertEqual(sandbox.apply_command(repo, patch_file, True),
+                         ["git", "-C", str(repo), "apply", "--ignore-whitespace", str(patch_file)])
 
 
 if __name__ == "__main__":
