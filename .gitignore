@@ -3,3 +3,4 @@
 *.bundle
 sandbox.yaml
 patches/
+__pycache__/

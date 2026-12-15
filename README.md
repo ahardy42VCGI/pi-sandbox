@@ -21,6 +21,8 @@ For the design, the risks in detail, the sources, and the test record, see [mess
 | `squid.conf` | Proxy rules. Deny by default. |
 | `allowlist.txt` | The hosts that are permitted |
 | `models.json` | Pi provider for Foundry |
+| `sandbox.py`, `sandbox.py.lock` | The tool that moves a repository in and out (section 4.5) |
+| `sandbox.example.yaml` | Example configuration for the tool. Your copy, `sandbox.yaml`, is not committed. |
 
 Do not put this folder in a repository that the agent works on.
 
@@ -43,6 +45,7 @@ Do not put this folder in a repository that the agent works on.
 | Shell | PowerShell | Terminal (zsh or bash) |
 | Azure CLI on the host | `winget install Microsoft.AzureCLI` | `brew install azure-cli` |
 | Git on the host | Git for Windows | Xcode tools or Homebrew |
+| uv on the host (for the tool, section 4.5) | `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/0.13.15/install.ps1 \| iex"` | `curl -LsSf https://astral.sh/uv/0.13.15/install.sh \| sh` |
 | Azure role | Foundry User or Cognitive Services User on the resource | Same |
 
 You also must know the Foundry resource name and the Claude deployment name.
@@ -207,6 +210,52 @@ Read the patch before you apply it. On Windows, if `git apply` reports whitespac
 | `docker compose down` | Removes the containers and networks. Keeps the volumes. |
 | `docker compose down -v` | Removes all, with the code and the sessions in the volumes. |
 
+### 4.5 Do sections 4.1 and 4.3 with the tool
+
+`sandbox.py` does the copy in, the tag, and the patch for you. It works the same in PowerShell, Git Bash, and a Mac terminal. It never applies a patch to your repository. The patch is still the gate: read it before you apply it.
+
+Setup, one time:
+
+1. Install uv (Prerequisites). Open a new terminal after the install.
+2. Copy `sandbox.example.yaml` to `sandbox.yaml` in this folder.
+3. In `sandbox.yaml`, add a name and a path for each repository.
+
+```yaml
+repos:
+  myrepo:
+    path: C:/src/myrepo
+    branch: main        # optional; default: the current branch
+```
+
+The first run downloads PyYAML (and, if necessary, Python). After that, no download is necessary.
+
+In Git Bash, the tool needs no special setting. But a `docker compose` command that you type with a container path (for example `-w /workspace/myrepo`) needs `MSYS_NO_PATHCONV=1` before it, because Git Bash changes arguments that start with `/`.
+
+Run the commands in this folder:
+
+| Command | Result |
+|---|---|
+| `uv run sandbox.py push myrepo` | Copies the committed history of the branch into `/workspace/myrepo`, as user `node`, and sets the tag `sandbox-base`. Uncommitted changes are not copied. The `chown` step and the tag in section 4.1 are not necessary. |
+| `uv run sandbox.py pull myrepo` | Saves Pi's work as `patches/myrepo-<date>-<time>.patch`, shows a summary, checks that the patch applies, and prints the command to apply it. |
+| `uv run sandbox.py update myrepo --discard` | Brings new commits from the host into the container, and starts again from them. Use it after you applied and committed a patch. |
+
+Options:
+
+| Option | Result |
+|---|---|
+| `push --replace` | Removes the copy in the container first. Work in it that was not pulled is lost. |
+| `push --allow-secret-files` | Copies even if the branch has files such as `.env`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, or `id_rsa`. |
+| `update --discard` | Discards Pi's work in the container. Without it, `update` stops if there is work. |
+| `--config PATH` | Uses another configuration file. Put it before the command. |
+
+The usual order:
+
+1. `push` the repository.
+2. Work with Pi (section 4.2).
+3. `pull`. Read the patch.
+4. Apply the patch on the host and commit there.
+5. `update --discard`. Pi then works on the new commit, and the next patch has only new work.
+
 ## 5. Python
 
 The image has Python 3.12, installed by [uv](https://docs.astral.sh/uv/) when the image is built. `python`, `python3`, `python3.12`, `uv`, and `uvx` are on the `PATH`. Python is in `/opt/python` and the owner is `root`, so the agent can use it but cannot change it.
@@ -281,6 +330,14 @@ Do not add `github.com` if you can avoid it. The agent can send data to any repo
 | `fatal: Failed to resolve 'HEAD' as a valid ref` from `git tag` | The repository has no commits | Section 4.1 |
 | `Permission denied` in `/workspace` | The `chown` step was not done | Do the `chown` step in section 4.1 |
 | The proxy does not start | Syntax error in `squid.conf` | `docker compose logs proxy` |
+| `sandbox.py`: `The 'pi' container is not running` | The stack is stopped | `docker compose up -d`, then section 3 |
+| `sandbox.py`: `'x' is not in ...sandbox.yaml` | The name is not in the configuration | Add it to `sandbox.yaml`, or use a name from the list in the message |
+| `sandbox.py`: `Configuration file not found` | There is no `sandbox.yaml` | Copy `sandbox.example.yaml` to `sandbox.yaml` |
+| `sandbox.py push`: `already exists in the container` | The repository was pushed before | `pull` first, then `push --replace` |
+| `sandbox.py push`: `files that look like secrets` | The branch has a file such as `.env` or `*.pem` | Remove it from the repository, or use `--allow-secret-files` |
+| `sandbox.py update`: `has work since sandbox-base` | Pi's work was not pulled | `pull`, apply and commit on the host, then `update --discard` |
+| `sandbox.py update`: `does not contain sandbox-base` | The host branch was rebased or reset | `push --replace` |
+| `uv` warns that `VIRTUAL_ENV ... will be ignored` | Another Python environment is active (for example, ArcGIS Pro) | No action. uv uses its own environment for the tool. |
 
 ## 9. Risks that stay
 
