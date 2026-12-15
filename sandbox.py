@@ -240,7 +240,38 @@ def cmd_push(repo: RepoConfig, *, replace: bool, allow_secret_files: bool) -> No
 
 
 def cmd_update(repo: RepoConfig, *, discard: bool) -> None:
-    raise ToolError("not implemented")
+    branch = resolve_branch(repo)
+    dest = require_container_dir(repo)
+
+    dirty = pi_exec(["git", "status", "--porcelain"], workdir=dest).stdout.strip()
+    ahead = pi_exec(["git", "rev-list", "--count", "sandbox-base..HEAD"],
+                    workdir=dest).stdout.decode().strip()
+    has_work = bool(dirty) or ahead != "0"
+    if has_work and not discard:
+        raise ToolError(
+            f"{dest} has work since sandbox-base. Do this first:\n"
+            f"  1. uv run sandbox.py pull {repo.name}\n"
+            f"  2. Review the patch, apply it on the host, and commit on the host.\n"
+            f"  3. uv run sandbox.py update {repo.name} --discard"
+        )
+    if has_work:
+        info(f"Discarding the work in {dest} (--discard). The patch in patches/ is the record.")
+        pi_exec(["git", "reset", "--quiet", "--hard", "sandbox-base"], workdir=dest)
+        pi_exec(["git", "clean", "-fdq"], workdir=dest)
+
+    info(f"Bringing '{branch}' of {repo.path} into {dest} ...")
+    with copied_bundle(repo, branch) as bundle:
+        pi_exec(["git", "fetch", "--quiet", bundle, branch], workdir=dest)
+        merge = pi_exec(["git", "merge", "--ff-only", "--quiet", "FETCH_HEAD"],
+                        workdir=dest, check=False)
+        if merge.returncode != 0:
+            raise ToolError(
+                f"'{branch}' on the host does not contain sandbox-base (for example, after a "
+                f"rebase on the host). Use 'push {repo.name} --replace'.\n"
+                + merge.stderr.decode("utf-8", errors="replace").strip()
+            )
+    pi_exec(["git", "tag", "-f", "sandbox-base"], workdir=dest)
+    info(f"Done. {dest} is at the head of '{branch}', tagged sandbox-base.")
 
 
 def patch_path(name: str, now: datetime) -> Path:
