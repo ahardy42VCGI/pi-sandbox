@@ -1,0 +1,22 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "foundry": {
+      "name": "Foundry Claude",
+      "baseUrl": "https://YOUR-RESOURCE.services.ai.azure.com/anthropic",
+      "api": "anthropic-messages",
+      "apiKey": "!foundry-token",
+      "authHeader": true,
+      "models": [
+        {
+          "id": "YOUR-DEPLOYMENT-NAME",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 200000,
+          "maxTokens": 32000,
+          "compat": { "forceAdaptiveThinking": true }
+        }
+      ]
+    }
+  }
+}

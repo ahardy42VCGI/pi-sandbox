@@ -1,0 +1,3 @@
+# One host name on each line. Keep this list as short as possible.
+# Replace YOUR-RESOURCE with the Foundry resource name.
+YOUR-RESOURCE.services.ai.azure.com

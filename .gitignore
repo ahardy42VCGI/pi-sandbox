@@ -4,3 +4,5 @@
 sandbox.yaml
 patches/
 __pycache__/
+models.json
+allowlist.txt

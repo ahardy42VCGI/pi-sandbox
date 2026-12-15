@@ -19,8 +19,8 @@ For the design, the risks in detail, the sources, and the test record, see [mess
 | `Dockerfile.pi` | Pi, git, ripgrep, curl, Python 3.12 (installed by uv) |
 | `Dockerfile.proxy` | Squid |
 | `squid.conf` | Proxy rules. Deny by default. |
-| `allowlist.txt` | The hosts that are permitted |
-| `models.json` | Pi provider for Foundry |
+| `allowlist.example.txt` | Example of the hosts that are permitted. Your copy, `allowlist.txt`, is not committed. |
+| `models.example.json` | Example Pi provider for Foundry. Your copy, `models.json`, is not committed. |
 | `sandbox.py`, `sandbox.py.lock` | The tool that moves a repository in and out (section 4.5) |
 | `sandbox.example.yaml` | Example configuration for the tool. Your copy, `sandbox.yaml`, is not committed. |
 
@@ -52,7 +52,16 @@ You also must know the Foundry resource name and the Claude deployment name.
 
 ## 1. Configure
 
-Put your values in two files:
+Make your own copies of the two example files. Your copies are not committed, so that the resource name stays out of the repository.
+
+```text
+cp models.example.json models.json
+cp allowlist.example.txt allowlist.txt
+```
+
+(In PowerShell, `cp` is an alias for `Copy-Item`, so the same lines work.)
+
+Put your values in the two copies:
 
 | File | Value |
 |---|---|
