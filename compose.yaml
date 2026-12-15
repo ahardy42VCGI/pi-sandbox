@@ -1,0 +1,43 @@
+name: pi-sandbox
+
+services:
+  proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.proxy
+    networks: [sandbox, egress]
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  pi:
+    build:
+      context: .
+      dockerfile: Dockerfile.pi
+    depends_on: [proxy]
+    init: true
+    networks: [sandbox]
+    environment:
+      HTTPS_PROXY: http://proxy:3128
+      HTTP_PROXY: http://proxy:3128
+      https_proxy: http://proxy:3128
+      http_proxy: http://proxy:3128
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+    volumes:
+      - workspace:/workspace
+      - pi-home:/home/node/.pi
+    tmpfs:
+      - /run/pi:uid=1000,gid=1000,mode=0700
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+
+networks:
+  sandbox:
+    internal: true
+  egress: {}
+
+volumes:
+  workspace:
+  pi-home:

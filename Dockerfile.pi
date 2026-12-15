@@ -1,0 +1,33 @@
+FROM node:24-bookworm-slim
+
+ARG PI_VERSION=1.10.0
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends bash ca-certificates curl git ripgrep \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@${PI_VERSION}
+
+# Helper: print the Entra ID token without line endings.
+RUN printf '#!/bin/sh\ntr -d "\\r\\n" < /run/pi/token\n' > /usr/local/bin/foundry-token \
+  && chmod 755 /usr/local/bin/foundry-token
+
+# Python 3.12 for the agent, installed by uv at build time.
+COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /uvx /usr/local/bin/
+ENV UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_PYTHON_BIN_DIR=/usr/local/bin
+RUN uv python install 3.12 --default
+
+COPY models.json /etc/pi/models.json
+RUN mkdir -p /workspace /home/node/.pi/agent \
+  && chown -R node:node /workspace /home/node/.pi
+
+USER node
+WORKDIR /workspace
+
+ENV PI_OFFLINE=1 \
+    PI_SKIP_VERSION_CHECK=1 \
+    PI_TELEMETRY=0
+
+# Copy the model configuration from the image on each start, then stay idle.
+CMD ["sh", "-c", "cp /etc/pi/models.json /home/node/.pi/agent/models.json && exec sleep infinity"]
