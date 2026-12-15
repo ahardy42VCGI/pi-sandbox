@@ -9,11 +9,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import os
 import re
 import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -177,8 +180,62 @@ def find_secret_files(paths: list[str]) -> list[str]:
     ]
 
 
+@contextlib.contextmanager
+def copied_bundle(repo: RepoConfig, branch: str) -> Iterator[str]:
+    """Bundle the host branch, stream it into the container, yield its container path.
+
+    The bundle goes in through stdin, so that the file is owned by node and node can
+    remove it from /tmp (sticky). Both copies are removed afterwards, also on error.
+    """
+    target = f"/tmp/sandbox-{repo.name}.bundle"
+    with tempfile.TemporaryDirectory() as tmp:
+        host_file = Path(tmp) / f"sandbox-{repo.name}.bundle"
+        run(["git", "-C", str(repo.path), "bundle", "create", "--quiet", str(host_file), branch])
+        try:
+            data = host_file.read_bytes() if host_file.exists() else b""
+            pi_exec(["sh", "-c", 'umask 077; cat > "$0"', target], input=data)
+            yield target
+        finally:
+            pi_exec(["rm", "-f", target], check=False)
+
+
 def cmd_push(repo: RepoConfig, *, replace: bool, allow_secret_files: bool) -> None:
-    raise ToolError("not implemented")
+    branch = resolve_branch(repo)
+    dest = container_dir(repo)
+
+    if host_git(repo, "status", "--porcelain").stdout.strip():
+        info(f"Warning: uncommitted changes in {repo.path} are not copied.")
+
+    names = host_git(repo, "ls-tree", "-r", "--name-only", "-z", branch).stdout
+    files = [n for n in names.decode("utf-8", errors="replace").split("\0") if n]
+    secrets = find_secret_files(files)
+    if secrets and not allow_secret_files:
+        listed = "\n".join(f"  {s}" for s in secrets)
+        raise ToolError(
+            f"{repo.name}: branch '{branch}' has files that look like secrets:\n{listed}\n"
+            f"Remove them from the repository, or use --allow-secret-files to copy anyway."
+        )
+    if secrets:
+        info(f"Warning: copying {len(secrets)} file(s) that look like secrets (--allow-secret-files).")
+
+    if container_dir_exists(repo):
+        if not replace:
+            raise ToolError(
+                f"{dest} already exists in the container.\n"
+                f"Use 'pull' to save Pi's work first, then 'push {repo.name} --replace'."
+            )
+        info(f"Removing {dest} (--replace). Work in it that was not pulled is lost.")
+        pi_exec(["rm", "-rf", dest])
+
+    info(f"Copying branch '{branch}' of {repo.path} into {dest} ...")
+    with copied_bundle(repo, branch) as bundle:
+        pi_exec(["git", "clone", "--quiet", "--branch", branch, bundle, dest])
+    pi_exec(["git", "remote", "remove", "origin"], workdir=dest)
+    pi_exec(["git", "tag", "sandbox-base"], workdir=dest)
+
+    info(f"Done. {dest} is at the head of '{branch}', tagged sandbox-base.")
+    info("Next: send the token if necessary (README section 3), then start Pi:")
+    info(f"  docker compose exec -w {dest} pi pi --model foundry/YOUR-DEPLOYMENT-NAME")
 
 
 def cmd_update(repo: RepoConfig, *, discard: bool) -> None:

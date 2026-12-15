@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -124,6 +125,18 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("app", err.getvalue())
         self.assertIn("other", err.getvalue())
+
+
+class BundleTests(unittest.TestCase):
+    def test_copied_bundle_removes_container_file_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = sandbox.RepoConfig("app", Path(tmp), "main")
+            with patch.object(sandbox, "run"), patch.object(sandbox, "pi_exec") as pe:
+                with self.assertRaises(RuntimeError):
+                    with sandbox.copied_bundle(repo, "main") as path:
+                        self.assertEqual(path, "/tmp/sandbox-app.bundle")
+                        raise RuntimeError("clone failed")
+        pe.assert_called_with(["rm", "-f", "/tmp/sandbox-app.bundle"], check=False)
 
 
 if __name__ == "__main__":
