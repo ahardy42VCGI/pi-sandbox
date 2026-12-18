@@ -246,6 +246,7 @@ Run the commands in this folder:
 |---|---|
 | `uv run sandbox.py push myrepo` | Copies the committed history of the branch into `/workspace/myrepo`, as user `node`, and sets the tag `sandbox-base`. Uncommitted changes are not copied. The `chown` step and the tag in section 4.1 are not necessary. |
 | `uv run sandbox.py pull myrepo` | Saves Pi's work as `patches/myrepo-<date>-<time>.patch`, shows a summary, checks that the patch applies, and prints the command to apply it. |
+| `uv run sandbox.py pull myrepo --commits` | Saves Pi's commits as `patches/myrepo-<date>-<time>.mbox`, lists them, checks that they apply, and prints the `git am` command to apply them. Each commit keeps Pi's message and author. Stops if there are uncommitted changes in the container. |
 | `uv run sandbox.py update myrepo --discard` | Brings new commits from the host into the container, and starts again from them. Use it after you applied and committed a patch. |
 
 Options:
@@ -254,6 +255,7 @@ Options:
 |---|---|
 | `push --replace` | Removes the copy in the container first. Work in it that was not pulled is lost. |
 | `push --allow-secret-files` | Copies even if the branch has files such as `.env`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, or `id_rsa`. |
+| `pull --commits` | Keeps Pi's separate commits instead of one patch. Pi must commit all work first. |
 | `update --discard` | Discards Pi's work in the container. Without it, `update` stops if there is work. |
 | `--config PATH` | Uses another configuration file. Put it before the command. |
 
@@ -262,7 +264,7 @@ The usual order:
 1. `push` the repository.
 2. Work with Pi (section 4.2).
 3. `pull`. Read the patch.
-4. Apply the patch on the host and commit there.
+4. Apply the patch on the host and commit there. With `pull --commits`, `git am` makes the commits for you.
 5. `update --discard`. Pi then works on the new commit, and the next patch has only new work.
 
 ## 5. Python

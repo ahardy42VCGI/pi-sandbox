@@ -301,13 +301,14 @@ def cmd_update(repo: RepoConfig, *, discard: bool) -> None:
     info(f"Done. {dest} is at the head of '{branch}', tagged sandbox-base.")
 
 
-def patch_path(name: str, now: datetime) -> Path:
-    return SCRIPT_DIR / "patches" / f"{name}-{now:%Y%m%d-%H%M%S}.patch"
+def patch_path(name: str, now: datetime, suffix: str = ".patch") -> Path:
+    return SCRIPT_DIR / "patches" / f"{name}-{now:%Y%m%d-%H%M%S}{suffix}"
 
 
-def apply_command(repo_path: Path, patch: Path, ignore_whitespace: bool) -> list[str]:
+def apply_command(repo_path: Path, patch: Path, ignore_whitespace: bool,
+                  am: bool = False) -> list[str]:
     # Forward slashes: Git Bash drops unquoted backslashes; git accepts / on Windows.
-    return ["git", "-C", repo_path.as_posix(), "apply",
+    return ["git", "-C", repo_path.as_posix(), "am" if am else "apply",
             *(["--ignore-whitespace"] if ignore_whitespace else []), patch.as_posix()]
 
 
@@ -328,9 +329,12 @@ def require_container_dir(repo: RepoConfig) -> str:
     return dest
 
 
-def cmd_pull(repo: RepoConfig) -> None:
+def cmd_pull(repo: RepoConfig, *, commits: bool = False) -> None:
     branch = resolve_branch(repo)
     dest = require_container_dir(repo)
+    if commits:
+        pull_commits(repo, branch, dest)
+        return
 
     pi_exec(["git", "add", "-A"], workdir=dest)
     patch = pi_exec(["git", "diff", "--binary", "--cached", "sandbox-base"], workdir=dest).stdout
@@ -343,6 +347,82 @@ def cmd_pull(repo: RepoConfig) -> None:
     path.write_bytes(patch)
     info(f"Patch saved: {path}")
 
+    ignore_ws = report_apply_check(repo, branch, dest, path)
+    info("Read the patch. To apply it after review:")
+    info(f"  {display_command(apply_command(repo.path, path, ignore_ws))}")
+
+
+def pull_commits(repo: RepoConfig, branch: str, dest: str) -> None:
+    if pi_exec(["git", "status", "--porcelain"], workdir=dest).stdout.strip():
+        raise ToolError(
+            f"{dest} has uncommitted changes. Have Pi commit them, or use "
+            f"'pull {repo.name}' without --commits."
+        )
+    count = pi_exec(["git", "rev-list", "--count", "sandbox-base..HEAD"],
+                    workdir=dest).stdout.decode().strip()
+    if count == "0":
+        info(f"No commits in {dest} since sandbox-base. No file written.")
+        return
+    merges = pi_exec(["git", "rev-list", "--merges", "--count", "sandbox-base..HEAD"],
+                     workdir=dest).stdout.decode().strip()
+    if merges != "0":
+        raise ToolError(
+            f"{dest} has merge commits since sandbox-base, and 'git am' cannot apply them. "
+            f"Use 'pull {repo.name}' without --commits."
+        )
+
+    mbox = pi_exec(["git", "format-patch", "--stdout", "--binary", "sandbox-base..HEAD"],
+                   workdir=dest).stdout
+    path = patch_path(repo.name, datetime.now(), ".mbox")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(mbox)
+
+    # Read the file the way 'git am' will, on the host. The container's git output can't
+    # be trusted to describe it (for example, a commit message that holds a mail header).
+    commits = mbox_commits(path)
+    if str(len(commits)) != count:
+        path.unlink()
+        raise ToolError(
+            f"The commits from {dest} read as {len(commits)} mail(s) for {count} commit(s). "
+            f"A commit message may hold a mail header or a diff. Use 'pull {repo.name}' "
+            f"without --commits, and read the patch."
+        )
+    info(f"Commits saved: {path}")
+    info(f"{count} commit(s), as 'git am' will make them (author, subject):")
+    for c in commits:
+        info(f"  {c}")
+
+    # Checked on the mbox itself, so the summary shows every change 'git am' applies,
+    # one commit after the other.
+    ignore_ws = report_apply_check(repo, branch, dest, path)
+
+    info("Read the commits. To apply them after review:")
+    info(f"  {display_command(apply_command(repo.path, path, ignore_ws, am=True))}")
+    info(f"If a commit does not apply: "
+         f"{display_command(['git', '-C', repo.path.as_posix(), 'am', '--abort'])}")
+
+
+def mbox_commits(mbox: Path) -> list[str]:
+    """Split the mbox with git's own mail parser and return 'Author <email>  Subject'
+    for each mail, as 'git am' will read it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        mails = Path(tmp) / "mails"
+        mails.mkdir()
+        run(["git", "mailsplit", f"-o{mails}", str(mbox)], cwd=Path(tmp))
+        result = []
+        for mail in sorted(mails.iterdir()):
+            out = run(["git", "mailinfo", str(Path(tmp) / "msg"), str(Path(tmp) / "patch")],
+                      cwd=Path(tmp), input=mail.read_bytes()).stdout
+            fields = dict(line.split(": ", 1) for line in
+                          out.decode("utf-8", errors="replace").splitlines() if ": " in line)
+            result.append(f"{fields.get('Author', '')} <{fields.get('Email', '')}>  "
+                          f"{fields.get('Subject', '')}")
+        return result
+
+
+def report_apply_check(repo: RepoConfig, branch: str, dest: str, path: Path) -> bool:
+    """Print the summary and the apply check for the diff in path. Return True if it
+    applies only with --ignore-whitespace."""
     warning = branch_warning(repo, branch)
     if warning:
         info(warning)
@@ -369,9 +449,7 @@ def cmd_pull(repo: RepoConfig) -> None:
     if base != head:
         info(f"Warning: the patch was made against {base[:12]}, but '{branch}' on the host "
              f"is at {head[:12]}.")
-
-    info("Read the patch. To apply it after review:")
-    info(f"  {display_command(apply_command(repo.path, path, ignore_ws))}")
+    return ignore_ws
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -399,6 +477,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("pull", help="save Pi's work as a patch file (never applied)")
     p.add_argument("name")
+    p.add_argument("--commits", action="store_true",
+                   help="save Pi's commits as an mbox file for 'git am' "
+                        "(needs no uncommitted changes)")
     return parser
 
 
@@ -417,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "update":
             cmd_update(repo, discard=args.discard)
         else:
-            cmd_pull(repo)
+            cmd_pull(repo, commits=args.commits)
     except ToolError as e:
         print(clean_text(f"Error: {e}"), file=sys.stderr)
         return 1

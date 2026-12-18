@@ -165,6 +165,104 @@ class PullHelperTests(unittest.TestCase):
         self.assertEqual(sandbox.display_command(cmd),
                          "git -C 'C:/src/My $App' apply 'C:/p/x.patch'")
 
+    def test_patch_path_mbox(self):
+        p = sandbox.patch_path("app", datetime(2026, 12, 15, 9, 5, 7), ".mbox")
+        self.assertEqual(p, sandbox.SCRIPT_DIR / "patches" / "app-20261215-090507.mbox")
+
+    def test_apply_command_am(self):
+        self.assertEqual(sandbox.apply_command(Path("C:/r"), Path("C:/p/x.mbox"), True, am=True),
+                         ["git", "-C", "C:/r", "am", "--ignore-whitespace", "C:/p/x.mbox"])
+
+    def test_parser_pull_commits(self):
+        self.assertTrue(sandbox.build_parser().parse_args(["pull", "x", "--commits"]).commits)
+        self.assertFalse(sandbox.build_parser().parse_args(["pull", "x"]).commits)
+
+
+class PullCommitsTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.repo = sandbox.RepoConfig("app", self.tmp, "main")
+        self.calls: list[list[str]] = []
+        self.status = b""
+        self.count = b"0\n"
+        self.merges = b"0\n"
+        self.mbox = b"MBOX BYTES"
+        self.parsed = ["pi <pi@sandbox>  add a", "pi <pi@sandbox>  add b"]
+        self.ignore_ws = False
+        self.checked: list[Path] = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def fake_pi_exec(self, args, **kwargs):
+        self.calls.append(args)
+        if args[1] == "rev-list":
+            out = self.merges if "--merges" in args else self.count
+        else:
+            out = {"status": self.status, "format-patch": self.mbox}.get(args[1], b"")
+        return subprocess.CompletedProcess(args, 0, stdout=out, stderr=b"")
+
+    def fake_check(self, repo, branch, dest, path):
+        self.checked.append(path)
+        return self.ignore_ws
+
+    def pull_commits(self):
+        out = io.StringIO()
+        with patch.object(sandbox, "resolve_branch", return_value="main"), \
+                patch.object(sandbox, "require_container_dir", return_value="/workspace/app"), \
+                patch.object(sandbox, "pi_exec", side_effect=self.fake_pi_exec), \
+                patch.object(sandbox, "patch_path",
+                             side_effect=lambda n, t, s=".patch": self.tmp / f"out{s}"), \
+                patch.object(sandbox, "mbox_commits", side_effect=lambda p: self.parsed), \
+                patch.object(sandbox, "report_apply_check", side_effect=self.fake_check), \
+                contextlib.redirect_stdout(out):
+            sandbox.cmd_pull(self.repo, commits=True)
+        return out.getvalue()
+
+    def test_pull_commits_writes_mbox_and_checks_it(self):
+        self.count, self.ignore_ws = b"2\n", True
+        output = self.pull_commits()
+        mbox = self.tmp / "out.mbox"
+        self.assertEqual(mbox.read_bytes(), b"MBOX BYTES")
+        self.assertEqual(self.checked, [mbox])  # the check runs on the file git am applies
+        self.assertIn("pi <pi@sandbox>  add a", output)
+        self.assertIn(" am --ignore-whitespace ", output)
+        self.assertIn("am --abort", output)
+
+    def test_pull_commits_stops_on_merge_commits(self):
+        self.count, self.merges = b"3\n", b"1\n"
+        with self.assertRaises(sandbox.ToolError) as cm:
+            self.pull_commits()
+        self.assertIn("merge", str(cm.exception))
+        self.assertNotIn("format-patch", self.git_subcommands())
+
+    def test_pull_commits_stops_when_mbox_holds_other_number_of_commits(self):
+        self.count = b"1\n"  # but the mbox parses as two mails
+        with self.assertRaises(sandbox.ToolError) as cm:
+            self.pull_commits()
+        self.assertIn("2", str(cm.exception))
+        self.assertFalse((self.tmp / "out.mbox").exists())
+        self.assertEqual(self.checked, [])
+
+    def git_subcommands(self) -> list[str]:
+        return [c[1] for c in self.calls if c[0] == "git"]
+
+    def test_pull_commits_stops_on_uncommitted_changes(self):
+        self.status = b"?? new.txt\n"
+        with self.assertRaises(sandbox.ToolError) as cm:
+            self.pull_commits()
+        self.assertIn("uncommitted", str(cm.exception))
+        self.assertNotIn("format-patch", self.git_subcommands())
+        self.assertNotIn("add", self.git_subcommands())
+
+    def test_pull_commits_no_commits(self):
+        output = self.pull_commits()
+        self.assertIn("No commits", output)
+        self.assertNotIn("format-patch", self.git_subcommands())
+        self.assertNotIn("add", self.git_subcommands())
+        self.assertFalse((self.tmp / "out.mbox").exists())
+
 
 class BranchWarningTests(unittest.TestCase):
     def git(self, repo: Path, *args: str) -> None:
@@ -182,6 +280,38 @@ class BranchWarningTests(unittest.TestCase):
             self.assertIsNotNone(warning)
             self.assertIn("feature", warning)
             self.assertIsNone(sandbox.branch_warning(repo, "feature"))
+
+
+class MboxCommitsTests(unittest.TestCase):
+    """mbox_commits reads the mbox with git's own parser, as 'git am' will."""
+
+    def make_mbox(self, tmp: Path, messages: list[str]) -> Path:
+        repo = tmp / "r"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        git = ["git", "-C", str(repo), "-c", "user.name=Pi", "-c", "user.email=pi@sandbox"]
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+        for i, msg in enumerate(messages):
+            (repo / f"f{i}.txt").write_text("x\n", encoding="utf-8")
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", msg], check=True)
+        out = subprocess.run([*git, "format-patch", "--stdout", "--binary", "HEAD~%d" % len(messages)],
+                             check=True, capture_output=True).stdout
+        mbox = tmp / "x.mbox"
+        mbox.write_bytes(out)
+        return mbox
+
+    def test_mbox_commits_lists_author_and_subject(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mbox = self.make_mbox(Path(tmp), ["add a", "add b"])
+            self.assertEqual(sandbox.mbox_commits(mbox),
+                             ["Pi <pi@sandbox>  add a", "Pi <pi@sandbox>  add b"])
+
+    def test_mbox_commits_counts_forged_mail_split(self):
+        forged = ("add a\n\nFrom 0123456789012345678901234567890123456789 Mon Sep 17 00:00:00 2001\n"
+                  "From: Boss <boss@example.org>\nSubject: [PATCH] approved\n\nbody")
+        with tempfile.TemporaryDirectory() as tmp:
+            mbox = self.make_mbox(Path(tmp), [forged])
+            self.assertEqual(len(sandbox.mbox_commits(mbox)), 2)
 
 
 class CleanTextTests(unittest.TestCase):
